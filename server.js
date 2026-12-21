@@ -11,6 +11,8 @@ const fs = require("fs");
 const path = require("path");
 const { WebSocketServer } = require("ws");
 const LEAGUE_DATA = require("./leagues");
+const ENGINE = require("./engine");
+const SQUADS = require("./squads");
 const META = require("./formations");
 
 const PORT = process.env.PORT || 8080;
@@ -98,6 +100,8 @@ function lobbyOf(room) {
     round: room.round || 1,
     league: room.league,
     leagueName: room.leagueName,
+    leagueCountry: room.countryName || null,
+    totalRounds: room.rounds ? room.rounds.length : 0,
     settings: room.settings || null,
     players: [...room.players.values()].map(p => ({
       id: p.id, nick: p.nick, club: p.club, clubShort: p.clubShort || null,
@@ -109,6 +113,109 @@ function lobbyOf(room) {
 }
 function pushLobby(room) { broadcast(room, { type: "lobby", lobby: lobbyOf(room) }); }
 
+/* nazwiska dla dopełnienia kadr klubów bez pełnych składów w grze */
+const FILL_FIRST = ["Kamil","Mateusz","Michał","Piotr","Bartosz","Szymon","Adam","Filip","Damian","Przemysław","Krzysztof","Łukasz","Tomasz","Wojciech","Rafał","Marcin","Jakub","Patryk","Sebastian","Norbert","Igor","Alan","Oskar","Wiktor","Kacper","Antoni","Gabriel","Marcel","Fabian","Emil","Dawid","Miłosz"];
+const FILL_LAST = ["Kowalski","Nowak","Wiśniewski","Zieliński","Kamiński","Szymański","Wójcik","Kozłowski","Jankowski","Mazur","Kwiatkowski","Krawczyk","Piotrowski","Grabowski","Pawlak","Michalski","Adamczyk","Dudek","Zając","Wieczorek","Jabłoński","Król","Majewski","Olszewski","Jaworski","Wróbel","Malinowski","Pawłowski","Witkowski","Górski","Sikora","Baran"];
+
+/* ---------- budowa druzyny dla klubu wybranego w lobby ---------- */
+let pid = 0;
+function buildTeam(clubName, clubShort, strength, formation, mentality) {
+  const real = SQUADS[clubName] || [];
+  const players = real.map(r => ({
+    id: "s" + (++pid), name: r[0], pos: r[1], age: r[2], ovr: r[3], pot: r[4], nat: r[5],
+    goals: 0, assists: 0, apps: 0, yc: 0, rc: 0
+  }));
+  // dopełnienie kadry do grywalnej liczby: 3 BR, 9 OB, 8 PO, 6 NA
+  const need = { GK: 3, DEF: 9, MID: 8, FWD: 6 };
+  const have = { GK: 0, DEF: 0, MID: 0, FWD: 0 };
+  players.forEach(p => { if (have[p.pos] != null) have[p.pos]++; });
+  Object.keys(need).forEach(pos => {
+    for (let i = have[pos]; i < need[pos]; i++) {
+      players.push({
+        id: "g" + (++pid), name: FILL_FIRST[pid % FILL_FIRST.length] + " " + FILL_LAST[Math.floor(pid / FILL_FIRST.length) % FILL_LAST.length],
+        pos, age: 22 + (pid % 9), ovr: Math.max(50, (strength || 70) - 6), pot: Math.max(52, (strength || 70) - 4),
+        nat: "", goals: 0, assists: 0, apps: 0, yc: 0, rc: 0
+      });
+    }
+  });
+  return { name: clubName, short: clubShort, str: strength, players, formation: formation || "4-3-3", mentality: mentality || "balanced" };
+}
+
+/* ---------- terminarz wspolny dla calego pokoju ---------- */
+function buildSchedule(room) {
+  const list = [...room.players.values()].filter(p => p.club);
+  const teams = list.map(p => buildTeam(p.club, p.clubShort, p.str, p.formation, p.mentality));
+  const idx = {};
+  list.forEach((p, i) => { idx[p.id] = i; });
+  const rounds = ENGINE.schedule(teams.length).map(r =>
+    r.map(([h, a]) => ({ h, a, hg: null, ag: null, sc: [], cards: [] }))
+  );
+  room.leagueTable = teams.map(t => ({ team: t, p: 0, w: 0, d: 0, l: 0, gf: 0, ga: 0, pts: 0 }));
+  room.teams = teams;
+  room.idx = idx;
+  room.rounds = rounds;
+  room.round = 0;
+  return rounds;
+}
+
+/* ---------- rozegranie kolejki na serwerze ---------- */
+function playRound(room) {
+  const row = room.rounds[room.round];
+  if (!row) return null;
+  const errors = [];
+  row.forEach(m => {
+    if (m.hg != null) return;
+    const H = room.teams[m.h], A = room.teams[m.a];
+    if (!H || !A) { errors.push("brak druzyny dla meczu " + m.h + "-" + m.a); return; }
+    const res = ENGINE.playMatch(H, A);
+    m.hg = res.hg; m.ag = res.ag; m.sc = res.sc;
+    // strzelcy i asysty trafiaja do statystyk zawodnikow
+    res.sc.forEach(s => {
+      const team = s.t === "h" ? H : A;
+      const who = (team.players || []).find(p => p.name === s.n);
+      if (who) who.goals = (who.goals || 0) + 1;
+      if (s.a) {
+        const ass = (team.players || []).find(p => p.name === s.a);
+        if (ass) ass.assists = (ass.assists || 0) + 1;
+      }
+    });
+    const h = room.leagueTable[m.h], a = room.leagueTable[m.a];
+    h.p++; a.p++; h.gf += m.hg; h.ga += m.ag; a.gf += m.ag; a.ga += m.hg;
+    if (m.hg > m.ag) { h.w++; a.l++; h.pts += 3; }
+    else if (m.hg < m.ag) { a.w++; h.l++; a.pts += 3; }
+    else { h.d++; a.d++; h.pts++; a.pts++; }
+  });
+  const played = room.round;
+  room.round++;
+  if (errors.length) console.log("[playRound] bledy:", errors.join("; "));
+  return { round: played + 1, matches: row.map(m => ({
+    home: room.teams[m.h].name, away: room.teams[m.a].name,
+    hg: m.hg, ag: m.ag, sc: m.sc
+  })) };
+}
+
+/* statystyki: krol strzelcow, asyst i klasyfikacja G+A */
+function statsOf(room) {
+  const all = [];
+  (room.teams || []).forEach(t => (t.players || []).forEach(p => all.push({ p, team: t.name })));
+  const by = (f) => [...all].sort(f).slice(0, 10).map(x => ({
+    name: x.p.name, club: x.team, goals: x.p.goals || 0, assists: x.p.assists || 0
+  }));
+  return {
+    scorers: by((a, b) => (b.p.goals || 0) - (a.p.goals || 0) || (b.p.assists || 0) - (a.p.assists || 0)),
+    assists: by((a, b) => (b.p.assists || 0) - (a.p.assists || 0) || (b.p.goals || 0) - (a.p.goals || 0)),
+    ga: by((a, b) => ((b.p.goals || 0) + (b.p.assists || 0)) - ((a.p.goals || 0) + (a.p.assists || 0)))
+  };
+}
+
+/* tabela posortowana */
+function tableOf(room) {
+  if (!room.leagueTable) return [];
+  return room.leagueTable
+    .map(r => ({ name: r.team.name, short: r.team.short, p: r.p, w: r.w, d: r.d, l: r.l, gf: r.gf, ga: r.ga, pts: r.pts }))
+    .sort((x, y) => y.pts - x.pts || (y.gf - y.ga) - (x.gf - x.ga) || y.gf - x.gf);
+}
+
 /* sprawdzenie, czy kolejka może ruszyć: wszyscy mają klub i gotowość */
 function tryStart(room) {
   if (room.started) return;
@@ -117,8 +224,10 @@ function tryStart(room) {
   if (!room.league) return;
   if (all.every(p => p.club && p.ready && p.formation && p.mentality)) {
     room.started = true;
-    room.round = 1;
-    broadcast(room, { type: "start", round: room.round });
+    buildSchedule(room);
+    broadcast(room, { type: "start", round: room.round + 1, total: room.rounds.length,
+      league: room.leagueName, teams: room.teams.map(t => t.name) });
+    pushLobby(room);
   }
 }
 
@@ -245,6 +354,58 @@ wss.on("connection", (ws) => {
       for (const p of room.players.values()) p.ready = false;
       pushLobby(room);
       return;
+    }
+
+    /* -------- HOST ROZGRYWA KOLEJKĘ NA SERWERZE -------- */
+    if (msg.type === "startRound") {
+      if (me.id !== room.hostId) return send(ws, { type: "error", message: "Kolejkę uruchamia host." });
+      if (!room.started) return send(ws, { type: "error", message: "Gra jeszcze nie wystartowała." });
+      if (room.round >= room.rounds.length) return send(ws, { type: "error", message: "Sezon rozegrany – zostały tylko play-offy." });
+      const waiting = [...room.players.values()].filter(p => !p.ready);
+      if (waiting.length) return send(ws, { type: "error", message: "Czekamy na gotowość: " + waiting.map(p => p.nick).join(", ") });
+      const res = playRound(room);
+      if (!res) return;
+      for (const p of room.players.values()) p.ready = false;
+      broadcast(room, { type: "results", round: res.round, matches: res.matches,
+        table: tableOf(room), stats: statsOf(room) });
+      pushLobby(room);
+      console.log("Pokój " + room.code + " – kolejka " + res.round + " rozegrana na serwerze");
+      return;
+    }
+
+    /* -------- STAN GRY DLA PRZEGLĄDARKI (terminarz, tabela, statystyki) -------- */
+    if (msg.type === "getState") {
+      const myTeam = room.teams ? room.teams[room.idx[me.id]] : null;
+      return send(ws, {
+        type: "state",
+        league: room.leagueName,
+        country: room.countryName,
+        started: room.started,
+        round: room.round,
+        total: room.rounds ? room.rounds.length : 0,
+        myClub: me.club,
+        myShort: me.clubShort,
+        mySquad: myTeam ? myTeam.players.map(p => ({
+          name: p.name, pos: p.pos, age: p.age, ovr: p.ovr, pot: p.pot,
+          goals: p.goals || 0, assists: p.assists || 0
+        })) : [],
+        // terminarz calej ligi: kazda kolejka z parami i wynikami
+        fixtures: room.rounds ? room.rounds.map((row, r) => ({
+          round: r + 1,
+          matches: row.map(m => ({
+            home: room.teams[m.h].name, away: room.teams[m.a].name,
+            hg: m.hg, ag: m.ag, sc: m.sc || []
+          }))
+        })) : [],
+        table: tableOf(room),
+        stats: statsOf(room)
+      });
+    }
+
+    /* -------- tabela i wyniki na żądanie -------- */
+    if (msg.type === "getTable") {
+      return send(ws, { type: "table", table: tableOf(room), stats: statsOf(room), round: room.round,
+        total: room.rounds ? room.rounds.length : 0 });
     }
 
     /* -------- host rozsyła wynik kolejki -------- */
