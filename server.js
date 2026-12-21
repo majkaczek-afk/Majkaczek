@@ -222,13 +222,43 @@ function tryStart(room) {
   const all = [...room.players.values()];
   if (all.length < 2) return;
   if (!room.league) return;
-  if (all.every(p => p.club && p.ready && p.formation && p.mentality)) {
+  if (all.every(p => p.ai || (p.club && p.ready && p.formation && p.mentality))) {
     room.started = true;
     buildSchedule(room);
     broadcast(room, { type: "start", round: room.round + 1, total: room.rounds.length,
       league: room.leagueName, teams: room.teams.map(t => t.name) });
     pushLobby(room);
   }
+}
+
+/* wspólna wysyłka stanu gry do przeglądarki */
+function sendState(room, playerId, ws) {
+  const myIdx = room.idx ? room.idx[playerId] : -1;
+  const myTeam = (room.teams && myIdx >= 0) ? room.teams[myIdx] : null;
+  const me = room.players.get(playerId);
+  return send(ws, {
+    type: "state",
+    league: room.leagueName,
+    country: room.countryName,
+    started: room.started,
+    round: room.round,
+    total: room.rounds ? room.rounds.length : 0,
+    myClub: myTeam ? myTeam.name : (me && me.club) || null,
+    myShort: myTeam ? myTeam.short : (me && me.clubShort) || null,
+    mySquad: myTeam ? myTeam.players.map(p => ({
+      name: p.name, pos: p.pos, age: p.age, ovr: p.ovr, pot: p.pot,
+      goals: p.goals || 0, assists: p.assists || 0
+    })) : [],
+    fixtures: room.rounds ? room.rounds.map((row, r) => ({
+      round: r + 1,
+      matches: row.map(m => ({
+        home: room.teams[m.h].name, away: room.teams[m.a].name,
+        hg: m.hg, ag: m.ag, sc: m.sc || []
+      }))
+    })) : [],
+    table: tableOf(room),
+    stats: statsOf(room)
+  });
 }
 
 wss.on("connection", (ws) => {
@@ -356,12 +386,62 @@ wss.on("connection", (ws) => {
       return;
     }
 
+    /* -------- GRACZ Z PRZEGLĄDARKI ZGŁASZA GOTOWOŚĆ -------- */
+    if (msg.type === "readyRemote") {
+      me.ready = true;
+      // gdy wszyscy gotowi, host nie musi nic klikać: kolejka rusza sama
+      const all = [...room.players.values()].filter(p => !p.spectator);
+      if (all.length && all.every(p => p.ai || p.ready)) {
+        const waiting = [...room.players.values()].filter(p => !p.ready && !p.ai && !p.spectator);
+        if (!waiting.length) {
+          const res = playRound(room);
+          if (res) {
+            for (const p of room.players.values()) p.ready = false;
+            broadcast(room, { type: "results", round: res.round, matches: res.matches,
+              table: tableOf(room), stats: statsOf(room) });
+            sendState(room, me.id, ws);
+            pushLobby(room);
+          }
+        }
+      }
+      return;
+    }
+
+    /* -------- SZYBKI START: host sam, reszta to rywale AI -------- */
+    if (msg.type === "quickStart") {
+      if (me.id !== room.hostId) return send(ws, { type: "error", message: "Startuje host." });
+      if (!room.league) return send(ws, { type: "error", message: "Najpierw wybierz ligę." });
+      if (!me.club) return send(ws, { type: "error", message: "Najpierw wybierz swój klub." });
+      if (!me.formation) me.formation = "4-3-3";
+      if (!me.mentality) me.mentality = "balanced";
+      const lg = findLeague(room.league);
+      const zajete = [...room.players.values()].map(p => p.club);
+      const wolne = lg.league.clubs.filter(c => !zajete.includes(c.n));
+      const ile = Math.max(0, Math.min(7, 8 - room.players.size));
+      for (let i = 0; i < ile && i < wolne.length; i++) {
+        const c = wolne[i];
+        const id = newId();
+        room.players.set(id, {
+          id, ws: { readyState: 3, OPEN: 1, send() {} }, nick: "AI " + c.s,
+          club: c.n, clubShort: c.s, budget: c.b,
+          formation: "4-3-3", mentality: "balanced", ready: true, ai: true
+        });
+      }
+      me.ready = true;
+      room.started = true;
+      buildSchedule(room);
+      broadcast(room, { type: "start", round: 1, total: room.rounds.length, league: room.leagueName });
+      send(ws, { type: "chat", from: "system", text: "Szybki start: w lidze sa rywale AI. Ty uruchamiasz kolejki.", t: Date.now() });
+      pushLobby(room);
+      return;
+    }
+
     /* -------- HOST ROZGRYWA KOLEJKĘ NA SERWERZE -------- */
     if (msg.type === "startRound") {
       if (me.id !== room.hostId) return send(ws, { type: "error", message: "Kolejkę uruchamia host." });
       if (!room.started) return send(ws, { type: "error", message: "Gra jeszcze nie wystartowała." });
       if (room.round >= room.rounds.length) return send(ws, { type: "error", message: "Sezon rozegrany – zostały tylko play-offy." });
-      const waiting = [...room.players.values()].filter(p => !p.ready);
+      const waiting = [...room.players.values()].filter(p => !p.ready && !p.ai);
       if (waiting.length) return send(ws, { type: "error", message: "Czekamy na gotowość: " + waiting.map(p => p.nick).join(", ") });
       const res = playRound(room);
       if (!res) return;
@@ -373,35 +453,24 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    /* -------- STAN GRY DLA PRZEGLĄDARKI (terminarz, tabela, statystyki) -------- */
-    if (msg.type === "getState") {
-      const myTeam = room.teams ? room.teams[room.idx[me.id]] : null;
-      return send(ws, {
-        type: "state",
-        league: room.leagueName,
-        country: room.countryName,
-        started: room.started,
-        round: room.round,
-        total: room.rounds ? room.rounds.length : 0,
-        myClub: me.club,
-        myShort: me.clubShort,
-        mySquad: myTeam ? myTeam.players.map(p => ({
-          name: p.name, pos: p.pos, age: p.age, ovr: p.ovr, pot: p.pot,
-          goals: p.goals || 0, assists: p.assists || 0
-        })) : [],
-        // terminarz calej ligi: kazda kolejka z parami i wynikami
-        fixtures: room.rounds ? room.rounds.map((row, r) => ({
-          round: r + 1,
-          matches: row.map(m => ({
-            home: room.teams[m.h].name, away: room.teams[m.a].name,
-            hg: m.hg, ag: m.ag, sc: m.sc || []
-          }))
-        })) : [],
-        table: tableOf(room),
-        stats: statsOf(room)
-      });
+    /* -------- GRACZ Z PRZEGLĄDARKI: dołącz do gry bez pokoju -------- */
+    if (msg.type === "onlineJoin") {
+      // wybierz pierwszy pokój, w którym gra już trwa
+      let room = null;
+      for (const [code, r] of rooms) { if (r.started && r.teams) { room = r; break; } }
+      if (!room) return send(ws, { type: "error", message: "Żaden pokój nie ma rozpoczętej gry. Zacznij w lobby." });
+      const id = newId();
+      room.players.set(id, { id, ws, nick: "Widz", club: null, ready: true, spectator: true });
+      clients.set(ws, { id, code: room.code });
+      const res = sendState(room, id, ws);
+      console.log("Widz dołączył do gry w pokoju " + room.code);
+      return;
     }
 
+    /* -------- STAN GRY DLA PRZEGLĄDARKI (terminarz, tabela, statystyki) -------- */
+    if (msg.type === "getState") {
+      return sendState(room, me.id, ws);
+    }
     /* -------- tabela i wyniki na żądanie -------- */
     if (msg.type === "getTable") {
       return send(ws, { type: "table", table: tableOf(room), stats: statsOf(room), round: room.round,
