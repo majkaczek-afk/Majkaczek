@@ -10,6 +10,8 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const { WebSocketServer } = require("ws");
+const LEAGUE_DATA = require("./leagues");
+const META = require("./formations");
 
 const PORT = process.env.PORT || 8080;
 const MAX_PLAYERS = 8;
@@ -70,14 +72,37 @@ function send(ws, obj) {
 function broadcast(room, obj) {
   for (const p of room.players.values()) send(p.ws, obj);
 }
+/* lista krajow, lig i klubow do wyboru w lobby */
+function leaguesForClient() {
+  return LEAGUE_DATA.map(k => ({
+    id: k.id,
+    country: k.country,
+    leagues: k.leagues.map(l => ({
+      id: l.id,
+      name: l.name,
+      clubs: l.clubs.map(c => ({ name: c.n, short: c.s, str: c.str, budget: c.b })),
+    })),
+  }));
+}
+function findLeague(id) {
+  for (const k of LEAGUE_DATA)
+    for (const l of k.leagues)
+      if (l.id === id) return { countryId: k.id, country: k.country, league: l };
+  return null;
+}
 function lobbyOf(room) {
   return {
     code: room.code,
     hostId: room.hostId,
     started: room.started,
     round: room.round || 1,
+    league: room.league,
+    leagueName: room.leagueName,
+    settings: room.settings || null,
     players: [...room.players.values()].map(p => ({
-      id: p.id, nick: p.nick, club: p.club, budget: p.budget,
+      id: p.id, nick: p.nick, club: p.club, clubShort: p.clubShort || null,
+      budget: p.budget, formation: p.formation || null, mentality: p.mentality || null,
+      matchMode: p.matchMode || null, defLine: p.defLine || null, style: p.style || null,
       ready: p.ready, host: p.id === room.hostId, connected: p.ws.readyState === p.ws.OPEN,
     })),
   };
@@ -89,7 +114,8 @@ function tryStart(room) {
   if (room.started) return;
   const all = [...room.players.values()];
   if (all.length < 2) return;
-  if (all.every(p => p.club && p.ready)) {
+  if (!room.league) return;
+  if (all.every(p => p.club && p.ready && p.formation && p.mentality)) {
     room.started = true;
     room.round = 1;
     broadcast(room, { type: "start", round: room.round });
@@ -104,10 +130,12 @@ wss.on("connection", (ws) => {
     /* -------- utworzenie pokoju -------- */
     if (msg.type === "create") {
       const code = makeCode();
-      const room = { code, hostId: null, started: false, round: 1, players: new Map() };
+      const room = { code, hostId: null, started: false, round: 1, players: new Map(),
+      league: null, leagueName: null };   // wspolna liga dla calego pokoju
       const id = newId();
       room.hostId = id;
-      room.players.set(id, { id, ws, nick: (msg.nick || "Host").slice(0, 20), club: null, budget: null, ready: false });
+      room.players.set(id, { id, ws, nick: (msg.nick || "Host").slice(0, 20), club: null, clubShort: null, budget: null,
+        formation: null, mentality: null, matchMode: null, defLine: null, style: null, ready: false });
       rooms.set(code, room);
       clients.set(ws, { id, code });
       send(ws, { type: "joined", code, you: id, host: true });
@@ -124,7 +152,8 @@ wss.on("connection", (ws) => {
       if (room.started) return send(ws, { type: "error", message: "W tym pokoju gra już trwa." });
       if (room.players.size >= MAX_PLAYERS) return send(ws, { type: "error", message: "Pokój jest pełny – maksymalnie 8 osób." });
       const id = newId();
-      room.players.set(id, { id, ws, nick: (msg.nick || "Gracz").slice(0, 20), club: null, budget: null, ready: false });
+      room.players.set(id, { id, ws, nick: (msg.nick || "Gracz").slice(0, 20), club: null, clubShort: null, budget: null,
+        formation: null, mentality: null, matchMode: null, defLine: null, style: null, ready: false });
       clients.set(ws, { id, code });
       send(ws, { type: "joined", code, you: id, host: false });
       pushLobby(room);
@@ -136,6 +165,56 @@ wss.on("connection", (ws) => {
     const room = ctx && rooms.get(ctx.code);
     const me = room && room.players.get(ctx.id);
     if (!room || !me) return send(ws, { type: "error", message: "Nie jesteś w żadnym pokoju." });
+
+    /* -------- lista krajów, lig i klubów -------- */
+    if (msg.type === "leagues") {
+      return send(ws, { type: "leagues", data: leaguesForClient(), meta: META });
+    }
+
+    /* -------- host wybiera wspólną ligę dla pokoju -------- */
+    if (msg.type === "league") {
+      if (me.id !== room.hostId) return send(ws, { type: "error", message: "Ligę wybiera host." });
+      if (room.started) return send(ws, { type: "error", message: "Gra już trwa." });
+      const found = findLeague(msg.id);
+      if (!found) return send(ws, { type: "error", message: "Nie ma takiej ligi." });
+      room.league = found.league.id;
+      room.leagueName = found.league.name;
+      room.countryName = found.country;
+      // zmiana ligi czyści kluby graczy – lista klubów jest inna
+      for (const p of room.players.values()) { p.club = null; p.clubShort = null; p.ready = false; }
+      pushLobby(room);
+      return;
+    }
+
+    /* -------- wybór klubu z listy wspólnej ligi -------- */
+    if (msg.type === "pickClub") {
+      if (room.started) return send(ws, { type: "error", message: "Gra już trwa." });
+      if (!room.league) return send(ws, { type: "error", message: "Najpierw host wybiera ligę." });
+      const lg = findLeague(room.league);
+      const club = lg && lg.league.clubs.find(c => c.n === msg.club);
+      if (!club) return send(ws, { type: "error", message: "Nie ma takiego klubu w tej lidze." });
+      const taken = [...room.players.values()].find(p => p.id !== me.id && p.club === club.n);
+      if (taken) return send(ws, { type: "error", message: "Klub " + club.n + " prowadzi już " + taken.nick + "." });
+      me.club = club.n;
+      me.clubShort = club.s;
+      if (msg.budget != null) me.budget = Number(msg.budget); else me.budget = club.b;
+      me.ready = false;
+      pushLobby(room);
+      return;
+    }
+
+    /* -------- ustawienia taktyczne gracza -------- */
+    if (msg.type === "settings") {
+      if (room.started) return send(ws, { type: "error", message: "Gra już trwa." });
+      if (msg.formation) me.formation = String(msg.formation).slice(0, 10);
+      if (msg.mentality) me.mentality = String(msg.mentality).slice(0, 12);
+      if (msg.matchMode) me.matchMode = String(msg.matchMode).slice(0, 8);
+      if (msg.defLine) me.defLine = String(msg.defLine).slice(0, 6);
+      if (msg.style) me.style = String(msg.style).slice(0, 12);
+      me.ready = false;
+      pushLobby(room);
+      return;
+    }
 
     /* -------- wybór klubu (klub nie może się powtarzać) -------- */
     if (msg.type === "club") {
