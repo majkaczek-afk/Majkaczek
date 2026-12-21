@@ -1,0 +1,17 @@
+{
+  "name": "menedzer-online",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Serwer lobby online do gry Kariera Menedzera",
+  "main": "server.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
